@@ -1,0 +1,112 @@
+name: CI Verification
+
+on:
+  pull_request:
+    branches: ['main']
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+  unit-and-integration:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Vitest suite
+        run: npm test
+
+  build-and-e2e:
+    name: Subpath Build & Playwright E2E
+    runs-on: ubuntu-latest
+    needs: [typecheck, unit-and-integration]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Build subpath bundle & run Playwright smoke tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  hardware-change-guard:
+    name: Hardware Protocol Change Guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect HID protocol or device model changes
+        run: |
+          CHANGED_HW=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -E '^src/(hid|models)/' || true)
+          if [ -n "$CHANGED_HW" ]; then
+            echo "::warning title=Hardware Protocol/Model Change Detected::HID 프로토콜 또는 모델/배열 정의 파일이 변경되었습니다. 머지 전 실기기 QA 체크리스트를 확인하세요."
+            {
+              echo "### ⚠️ 하드웨어 프로토콜 / 모델 정의 변경 감지"
+              echo ""
+              echo "다음 파일이 변경되었습니다:"
+              echo '```'
+              echo "$CHANGED_HW"
+              echo '```'
+              echo ""
+              echo "머지 전 PR 본문의 **실기기 QA 체크리스트**(백업 → 1키 저장 → 재연결 읽기 → 원복)를 완료해 주세요."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ✅ 하드웨어 프로토콜 / 모델 정의 변경 없음" >> "$GITHUB_STEP_SUMMARY"
+            echo "자동 CI(Typecheck, Unit/Integration, E2E) 통과 여부만 확인하면 됩니다." >> "$GITHUB_STEP_SUMMARY"
+          fi
