@@ -46,6 +46,7 @@ describe('App integration — safety guards and full HID workflows', () => {
     await connectVirtualKeyboard(device);
 
     // Key #1 (Esc) is selected by default; remap it to Caps Lock (HWCode 42)
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
     fireEvent.click(screen.getByTitle('Caps Lock (하드웨어 코드 42)'));
     const saveBtn = screen.getByRole('button', { name: '키보드에 저장 (1건 변경)' });
     expect(saveBtn).toBeEnabled();
@@ -99,6 +100,7 @@ describe('App integration — safety guards and full HID workflows', () => {
     });
     await connectVirtualKeyboard(device);
 
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
     fireEvent.click(screen.getByTitle('Caps Lock (하드웨어 코드 42)'));
     const saveBtn = screen.getByRole('button', { name: '키보드에 저장 (1건 변경)' });
 
@@ -122,6 +124,52 @@ describe('App integration — safety guards and full HID workflows', () => {
       expect(screen.getByRole('button', { name: '키보드에 저장' })).toBeDisabled();
       expect(screen.getByText(/단일 키 변경 — .*Caps Lock/)).toBeInTheDocument();
     });
+  });
+
+  it('preserves existing custom bindings on refresh when keyboard is switched to Standard Mode', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+      customModeEnabled: true,
+      initialBindings: new Map([
+        [bindingKey(1, 1), { layer: 1, keyIndex: 1, mode: 'single', hwCodes: [42] }],
+        [bindingKey(1, 2), { layer: 1, keyIndex: 2, mode: 'single', hwCodes: [43] }],
+      ]),
+    });
+    await connectVirtualKeyboard(device);
+
+    // User switches keyboard to Standard Mode and clicks [다시 읽기]
+    device.customModeEnabled = false;
+    fireEvent.click(screen.getByRole('button', { name: '다시 읽기' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/기존 커스텀 설정\(2개\)을 보호하기 위해 화면을 덮어쓰지 않았습니다/)
+      ).toBeInTheDocument();
+    });
+
+    // Existing custom key #1 (Caps Lock) is still preserved in UI
+    expect(screen.getByText(/단일 키 변경 — .*Caps Lock/)).toBeInTheDocument();
+  });
+
+  it('blocks saving when initial read returned 0 custom slots and user cancels confirmation', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+      customModeEnabled: false,
+    });
+    await connectVirtualKeyboard(device);
+
+    expect(
+      screen.getByText(/키보드에서 모든 키가 기본값으로 읽혔습니다/)
+    ).toBeInTheDocument();
+
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    fireEvent.click(screen.getByTitle('Caps Lock (하드웨어 코드 42)'));
+    fireEvent.click(screen.getByRole('button', { name: '키보드에 저장 (1건 변경)' }));
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(device.writeSessionCount).toBe(0);
   });
 
   it('reports verification failure and opens packet inspector when partial slot writes keep failing after retry', async () => {

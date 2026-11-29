@@ -262,6 +262,18 @@ export const App: React.FC = () => {
       const data = await clientRef.current!.readAll(spec?.supportsRgb ?? false);
       setSnapshot(data);
       setDraftBindings(cloneBindingsMap(data.bindings));
+      const targetLayout = KEYBOARD_LAYOUTS[spec?.layoutKind ?? '82'];
+      const loadedCustomCount = findBindingMismatches(
+        data.bindings,
+        new Map(),
+        targetLayout.keys
+      ).length;
+      if (loadedCustomCount === 0) {
+        const hint = getCustomModeHint(spec?.modelCode ?? 'GK888B');
+        setWarningMessage(
+          `키보드에서 모든 키가 기본값으로 읽혔습니다. 현재 일반(표준) 모드라면 기존에 저장해 둔 커스텀 키가 표시되지 않으며, 이 상태로 저장하면 기존 커스텀 키가 모두 기본값으로 초기화될 수 있습니다. ${hint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 먼저 눌러 주세요.`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(`데이터 읽기 중 오류가 발생했습니다: ${msg}`);
@@ -327,8 +339,39 @@ export const App: React.FC = () => {
     setIsBusy(true);
     try {
       const data = await clientRef.current.readAll(connected.spec?.supportsRgb ?? false);
-      setSnapshot(data);
-      setDraftBindings(cloneBindingsMap(data.bindings));
+      const targetLayout = connected.spec
+        ? KEYBOARD_LAYOUTS[connected.spec.layoutKind]
+        : activeLayout;
+      const loadedCustomCount = findBindingMismatches(
+        data.bindings,
+        new Map(),
+        targetLayout.keys
+      ).length;
+      const existingCustomCount = Math.max(
+        snapshot
+          ? findBindingMismatches(snapshot.bindings, new Map(), targetLayout.keys).length
+          : 0,
+        findBindingMismatches(draftBindings, new Map(), targetLayout.keys).length
+      );
+
+      if (loadedCustomCount === 0 && existingCustomCount > 0) {
+        appendLog({
+          direction: 'INFO',
+          summary: `다시 읽기 결과가 전부 기본값으로 응답되어 기존 커스텀 설정 ${existingCustomCount}개 보호`,
+          hex: `preserved=${existingCustomCount}`,
+        });
+        setWarningMessage(
+          `키보드에서 기본값만 응답되어 기존 커스텀 설정(${existingCustomCount}개)을 보호하기 위해 화면을 덮어쓰지 않았습니다. 현재 일반(표준) 모드일 가능성이 높으니 ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 다시 눌러 주세요.`
+        );
+      } else {
+        setSnapshot(data);
+        setDraftBindings(cloneBindingsMap(data.bindings));
+        if (loadedCustomCount === 0) {
+          setWarningMessage(
+            `키보드에서 모든 키가 기본값으로 읽혔습니다. 현재 일반(표준) 모드라면 기존에 저장해 둔 커스텀 키가 표시되지 않으며, 이 상태로 저장하면 기존 커스텀 키가 모두 기본값으로 초기화될 수 있습니다. ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 먼저 눌러 주세요.`
+          );
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(`새로고침 실패: ${msg}`);
@@ -530,6 +573,17 @@ export const App: React.FC = () => {
 
   const handleSaveToKeyboard = async () => {
     if (!connected || !clientRef.current || isPreviewingOtherModel) return;
+    const snapshotCustomCount = snapshot
+      ? findBindingMismatches(snapshot.bindings, new Map(), activeLayout.keys).length
+      : 0;
+    if (snapshotCustomCount === 0) {
+      const proceed = window.confirm(
+        `현재 키보드에서 불러온 설정이 모두 기본값입니다 (일반 모드 상태일 수 있음).\n\n일반(표준) 모드에서 그대로 저장하면 기존에 커스텀 모드에 저장해 둔 다른 키 설정들이 모두 기본값으로 초기화될 수 있습니다.\n\n${customModeHint.fullInstruction} 커스텀 모드 불빛이 켜져 있는지 확인하셨다면 [확인]을 눌러 저장하세요.`
+      );
+      if (!proceed) {
+        return;
+      }
+    }
     setErrorMessage(null);
     setWarningMessage(null);
     setStatusMessage(null);
@@ -585,9 +639,8 @@ export const App: React.FC = () => {
         );
       }
 
-      setSnapshot(verified);
-
       if (mismatches.length === 0) {
+        setSnapshot(verified);
         setDraftBindings(cloneBindingsMap(verified.bindings));
         setStatusMessage(
           `키보드에 설정을 저장하고 정상 반영까지 확인했습니다! (${customModeHint.fullInstruction} 커스텀 모드 불빛이 켜진 상태에서 변경한 키가 작동합니다.)`
@@ -605,6 +658,7 @@ export const App: React.FC = () => {
           `키보드로 저장 요청을 보냈습니다. 현재 일반(표준) 모드에서는 키보드 설정을 다시 읽어와도 기본값으로만 보이기 때문에 바로 확인이 어렵습니다. ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 눌러 적용 여부를 확인해 주세요.`
         );
       } else {
+        setSnapshot(verified);
         setShowPacketLog(true);
         const detail = mismatches
           .slice(0, 5)
