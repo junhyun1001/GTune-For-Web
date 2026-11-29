@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   findDeviceSpecByPid,
   findDeviceSpecByType,
+  getCustomModeHint,
   GK_DEVICE_SPECS,
   GK_MAX_SLOTS,
   MODEL_PREVIEW_PRESETS,
@@ -40,6 +41,10 @@ describe('Device registry, keyboard layouts, and keycode integrity', () => {
       expect(spec?.modelCode).toBe(preset.modelCode);
       expect(spec?.deviceType).toBe(preset.defaultDeviceType);
       expect(spec?.layoutKind).toBe(preset.layoutKind);
+
+      const hint = getCustomModeHint(preset.modelCode);
+      expect(hint.shortcut).toContain('Fn +');
+      expect(hint.fullInstruction).toContain(hint.shortcut);
     }
   });
 
