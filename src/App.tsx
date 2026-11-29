@@ -10,6 +10,7 @@ import {
 import { PacketLogEntry, WebHidTransport } from './hid/webHidTransport';
 import {
   findDeviceSpecByPid,
+  getCustomModeHint,
   GKDeviceSpec,
   HansungModelCode,
   MODEL_PREVIEW_PRESETS,
@@ -209,6 +210,7 @@ export const App: React.FC = () => {
   const [isBusy, setIsBusy] = useState<boolean>(false);
   const [saveProgress, setSaveProgress] = useState<{ done: number; total: number } | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [warningMessage, setWarningMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showPacketLog, setShowPacketLog] = useState<boolean>(false);
   const [packetLogs, setPacketLogs] = useState<PacketLogEntry[]>([]);
@@ -254,11 +256,24 @@ export const App: React.FC = () => {
 
     setIsBusy(true);
     setErrorMessage(null);
+    setWarningMessage(null);
     setStatusMessage(null);
     try {
       const data = await clientRef.current!.readAll(spec?.supportsRgb ?? false);
       setSnapshot(data);
       setDraftBindings(cloneBindingsMap(data.bindings));
+      const targetLayout = KEYBOARD_LAYOUTS[spec?.layoutKind ?? '82'];
+      const loadedCustomCount = findBindingMismatches(
+        data.bindings,
+        new Map(),
+        targetLayout.keys
+      ).length;
+      if (loadedCustomCount === 0) {
+        const hint = getCustomModeHint(spec?.modelCode ?? 'GK888B');
+        setWarningMessage(
+          `키보드에서 모든 키가 기본값으로 읽혔습니다. 현재 일반(표준) 모드라면 기존에 저장해 둔 커스텀 키가 표시되지 않으며, 이 상태로 저장하면 기존 커스텀 키가 모두 기본값으로 초기화될 수 있습니다. ${hint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 먼저 눌러 주세요.`
+        );
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(`데이터 읽기 중 오류가 발생했습니다: ${msg}`);
@@ -303,6 +318,7 @@ export const App: React.FC = () => {
 
   const handleConnectClick = async () => {
     setErrorMessage(null);
+    setWarningMessage(null);
     setStatusMessage(null);
     setIsBusy(true);
     try {
@@ -318,12 +334,44 @@ export const App: React.FC = () => {
   const handleRefreshClick = async () => {
     if (!connected || !clientRef.current) return;
     setErrorMessage(null);
+    setWarningMessage(null);
     setStatusMessage(null);
     setIsBusy(true);
     try {
       const data = await clientRef.current.readAll(connected.spec?.supportsRgb ?? false);
-      setSnapshot(data);
-      setDraftBindings(cloneBindingsMap(data.bindings));
+      const targetLayout = connected.spec
+        ? KEYBOARD_LAYOUTS[connected.spec.layoutKind]
+        : activeLayout;
+      const loadedCustomCount = findBindingMismatches(
+        data.bindings,
+        new Map(),
+        targetLayout.keys
+      ).length;
+      const existingCustomCount = Math.max(
+        snapshot
+          ? findBindingMismatches(snapshot.bindings, new Map(), targetLayout.keys).length
+          : 0,
+        findBindingMismatches(draftBindings, new Map(), targetLayout.keys).length
+      );
+
+      if (loadedCustomCount === 0 && existingCustomCount > 0) {
+        appendLog({
+          direction: 'INFO',
+          summary: `다시 읽기 결과가 전부 기본값으로 응답되어 기존 커스텀 설정 ${existingCustomCount}개 보호`,
+          hex: `preserved=${existingCustomCount}`,
+        });
+        setWarningMessage(
+          `키보드에서 기본값만 응답되어 기존 커스텀 설정(${existingCustomCount}개)을 보호하기 위해 화면을 덮어쓰지 않았습니다. 현재 일반(표준) 모드일 가능성이 높으니 ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 다시 눌러 주세요.`
+        );
+      } else {
+        setSnapshot(data);
+        setDraftBindings(cloneBindingsMap(data.bindings));
+        if (loadedCustomCount === 0) {
+          setWarningMessage(
+            `키보드에서 모든 키가 기본값으로 읽혔습니다. 현재 일반(표준) 모드라면 기존에 저장해 둔 커스텀 키가 표시되지 않으며, 이 상태로 저장하면 기존 커스텀 키가 모두 기본값으로 초기화될 수 있습니다. ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 먼저 눌러 주세요.`
+          );
+        }
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(`새로고침 실패: ${msg}`);
@@ -338,6 +386,7 @@ export const App: React.FC = () => {
     setSnapshot(null);
     setDraftBindings(new Map());
     setStatusMessage(null);
+    setWarningMessage(null);
     setErrorMessage(null);
   };
 
@@ -483,6 +532,7 @@ export const App: React.FC = () => {
 
   const handleRestoreDisabledTopKeys = () => {
     if (disabledTopKeys.length === 0) return;
+    setWarningMessage(null);
     setDraftBindings((prev) => {
       const next = cloneBindingsMap(prev);
       for (const k of disabledTopKeys) {
@@ -503,6 +553,7 @@ export const App: React.FC = () => {
   const handleUpdateSelectedBinding = (nextBinding: ParsedKeyBinding | null) => {
     const slotKey = bindingKey(activeLayer, selectedKeyIndex);
     setStatusMessage(null);
+    setWarningMessage(null);
     setDraftBindings((prev) => {
       const next = cloneBindingsMap(prev);
       if (!nextBinding) {
@@ -516,12 +567,25 @@ export const App: React.FC = () => {
 
   const handleDiscardChanges = () => {
     setDraftBindings(snapshot ? cloneBindingsMap(snapshot.bindings) : new Map());
+    setWarningMessage(null);
     setStatusMessage('저장하지 않은 편집 내용을 취소했습니다.');
   };
 
   const handleSaveToKeyboard = async () => {
     if (!connected || !clientRef.current || isPreviewingOtherModel) return;
+    const snapshotCustomCount = snapshot
+      ? findBindingMismatches(snapshot.bindings, new Map(), activeLayout.keys).length
+      : 0;
+    if (snapshotCustomCount === 0) {
+      const proceed = window.confirm(
+        `현재 키보드에서 불러온 설정이 모두 기본값입니다 (일반 모드 상태일 수 있음).\n\n일반(표준) 모드에서 그대로 저장하면 기존에 커스텀 모드에 저장해 둔 다른 키 설정들이 모두 기본값으로 초기화될 수 있습니다.\n\n${customModeHint.fullInstruction} 커스텀 모드 불빛이 켜져 있는지 확인하셨다면 [확인]을 눌러 저장하세요.`
+      );
+      if (!proceed) {
+        return;
+      }
+    }
     setErrorMessage(null);
+    setWarningMessage(null);
     setStatusMessage(null);
     setIsBusy(true);
     const keyCount = connected.spec?.keyCount ?? activeLayout.keys.length;
@@ -543,7 +607,15 @@ export const App: React.FC = () => {
         activeLayout.keys
       );
 
-      if (mismatches.length > 0) {
+      const requestedCustomCount = findBindingMismatches(
+        draftBindings,
+        new Map(),
+        activeLayout.keys
+      ).length;
+      const isAllFactoryDefaults =
+        findBindingMismatches(verified.bindings, new Map(), activeLayout.keys).length === 0;
+
+      if (mismatches.length > 0 && !(isAllFactoryDefaults && requestedCustomCount > 0)) {
         appendLog({
           direction: 'INFO',
           summary: `1차 검증에서 ${mismatches.length}개 슬롯 불일치 감지 — 30ms 저속 안전 모드로 자동 재전송`,
@@ -567,14 +639,26 @@ export const App: React.FC = () => {
         );
       }
 
-      setSnapshot(verified);
-
       if (mismatches.length === 0) {
+        setSnapshot(verified);
         setDraftBindings(cloneBindingsMap(verified.bindings));
         setStatusMessage(
-          `키보드 플래시 저장 및 0xF2 재검증을 모두 통과했습니다! (커스텀 모드 Fn + ${progKeyLabel} 점등 상태에서 일반 입력과 FN 조합 모두 적용됩니다.)`
+          `키보드에 설정을 저장하고 정상 반영까지 확인했습니다! (${customModeHint.fullInstruction} 커스텀 모드 불빛이 켜진 상태에서 변경한 키가 작동합니다.)`
+        );
+      } else if (
+        findBindingMismatches(verified.bindings, new Map(), activeLayout.keys).length === 0 &&
+        requestedCustomCount > 0
+      ) {
+        appendLog({
+          direction: 'INFO',
+          summary: '0xF2 재조회 결과가 전부 공장 초기값으로 응답됨 — 일반(표준) 모드 가능성',
+          hex: `custom=${requestedCustomCount}`,
+        });
+        setWarningMessage(
+          `키보드로 저장 요청을 보냈습니다. 현재 일반(표준) 모드에서는 키보드 설정을 다시 읽어와도 기본값으로만 보이기 때문에 바로 확인이 어렵습니다. ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 눌러 적용 여부를 확인해 주세요.`
         );
       } else {
+        setSnapshot(verified);
         setShowPacketLog(true);
         const detail = mismatches
           .slice(0, 5)
@@ -584,7 +668,7 @@ export const App: React.FC = () => {
           )
           .join(', ');
         setErrorMessage(
-          `0xF2 재조회 결과 ${mismatches.length}개 슬롯이 플래시에 반영되지 않았습니다 [${detail}]. 키보드가 표준 모드일 때는 하드웨어가 플래시 쓰기를 무시하므로, Fn + ${progKeyLabel}을 2~3초 눌러 커스텀 모드 LED를 켠 뒤 다시 저장해 주세요.`
+          `저장 후 다시 확인한 결과 ${mismatches.length}개 키가 정상적으로 반영되지 않았습니다 [${detail}]. 아래 패킷 로그를 확인한 뒤 다시 저장해 주세요.`
         );
       }
     } catch (err) {
@@ -619,6 +703,7 @@ export const App: React.FC = () => {
     ev.target.value = '';
     if (!file) return;
     setErrorMessage(null);
+    setWarningMessage(null);
     try {
       const text = await file.text();
       const parsed = parseProProfileXml(text);
@@ -642,14 +727,7 @@ export const App: React.FC = () => {
     [activeLayout.keys, selectedKeyIndex]
   );
 
-  const progKeyDef = useMemo(
-    () => activeLayout.keys.find((k) => k.defaultFn === 159),
-    [activeLayout.keys]
-  );
-
-  const progKeyLabel = progKeyDef
-    ? getHWKeyInfo(progKeyDef.defaultTop)[macLabels ? 'macLabel' : 'winLabel']
-    : 'Del';
+  const customModeHint = getCustomModeHint(selectedModel);
 
   const stats = useMemo(() => {
     if (!snapshot || isPreviewingOtherModel) {
@@ -808,21 +886,23 @@ export const App: React.FC = () => {
       {connected && !isPreviewingOtherModel && (
         <div className="banner banner-info">
           <span>
-            <strong>커스텀 모드 안내:</strong> 표준 모드(LED 꺼짐)는 공장 초기값 고정이며,{' '}
-            <strong>일반 입력(단독 키) · FN 조합 레이어 모두 커스텀 모드</strong>에서만 저장 및
-            동작합니다. 키보드의 <strong>Fn + Del</strong>을 2~3초 눌러 커스텀 모드
-            LED가 켜져 있는지 확인해 주세요.
+            <strong>커스텀 모드 안내:</strong> 일반(표준) 모드(불빛 꺼짐)에서는 원래 기본 키만
+            작동하며 저장된 설정을 불러와도 기본값으로만 보입니다.{' '}
+            <strong>변경한 키가 실제로 작동하고 저장 내용을 확인</strong>하려면 키보드의{' '}
+            <strong>{customModeHint.shortcut}</strong>{customModeHint.action} 커스텀 모드 불빛을 켠 상태에서
+            이용해 주세요.
           </span>
         </div>
       )}
 
       {errorMessage && <div className="banner banner-error">{errorMessage}</div>}
+      {warningMessage && <div className="banner banner-warning">{warningMessage}</div>}
       {statusMessage && <div className="banner banner-success">{statusMessage}</div>}
 
       {disabledTopKeys.length > 0 && (
         <div className="banner banner-warning">
           <span>
-            <strong>비활성 기본 키 감지:</strong> 현재 키보드 플래시에서 기본 레이어{' '}
+            <strong>비활성 기본 키 감지:</strong> 현재 키보드에 저장된 설정에서 기본 레이어{' '}
             {disabledTopKeys
               .map((k) => {
                 const info = getHWKeyInfo(k.defaultTop);

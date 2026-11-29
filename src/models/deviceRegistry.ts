@@ -69,6 +69,44 @@ export const MODEL_PREVIEW_PRESETS: readonly ModelPreviewPreset[] = [
   { modelCode: 'GK998B', title: 'GK998B', subtitle: '108키 방수/Pro 풀배열', defaultDeviceType: 14, defaultPid: 0x5330, layoutKind: '108' },
 ];
 
+export interface CustomModeHint {
+  shortcut: string;
+  action: string;
+  fullInstruction: string;
+}
+
+export const MODEL_CUSTOM_MODE_HINTS: Record<HansungModelCode, CustomModeHint> = {
+  GK868B: {
+    shortcut: 'Fn + Insert',
+    action: '를 2초간 눌러',
+    fullInstruction: 'Fn + Insert를 2초간 눌러',
+  },
+  GK888B: {
+    shortcut: 'Fn + Delete',
+    action: '를 2초간 눌러',
+    fullInstruction: 'Fn + Delete를 2초간 눌러',
+  },
+  GK893B: {
+    shortcut: 'Fn + Pause(Ⓜ)',
+    action: '를 한 번 눌러',
+    fullInstruction: 'Fn + Pause(Ⓜ)를 한 번 눌러',
+  },
+  GK898B: {
+    shortcut: 'Fn + Ⓜ(사용자 모드)',
+    action: '를 한 번 눌러',
+    fullInstruction: 'Fn + Ⓜ(사용자 모드)를 한 번 눌러',
+  },
+  GK998B: {
+    shortcut: 'Fn + Cal(Ⓜ)',
+    action: '를 한 번 눌러',
+    fullInstruction: 'Fn + Cal(Ⓜ)를 한 번 눌러',
+  },
+};
+
+export function getCustomModeHint(modelCode: HansungModelCode): CustomModeHint {
+  return MODEL_CUSTOM_MODE_HINTS[modelCode];
+}
+
 export function findDeviceSpecByPid(pid: number): GKDeviceSpec | undefined {
   return GK_DEVICE_SPECS.find((spec) => spec.pid === pid);
 }

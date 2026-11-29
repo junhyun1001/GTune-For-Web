@@ -16,7 +16,7 @@ export interface VirtualGKDeviceOptions {
   initialBindings?: Map<string, ParsedKeyBinding>;
   pressCounts?: number[];
   rgbColors?: RGBColor[];
-  standardModeIgnoreFlash?: boolean;
+  customModeEnabled?: boolean;
   dropSlotsOnWriteAttempt?: Map<number, Set<string>>;
 }
 
@@ -133,7 +133,7 @@ export class VirtualGKDevice {
   opened = false;
 
   firmwareVersion: string;
-  standardModeIgnoreFlash: boolean;
+  customModeEnabled: boolean;
   dropSlotsOnWriteAttempt: Map<number, Set<string>>;
   pressCounts: number[];
   rgbColors: RGBColor[];
@@ -141,6 +141,7 @@ export class VirtualGKDevice {
   readonly sentReports: Uint8Array[] = [];
   writeSessionCount = 0;
 
+  private factoryDefaultSlots = new Map<string, Uint8Array[]>();
   private flashSlots = new Map<string, Uint8Array[]>();
   private stagingSlots: Map<string, Uint8Array[]> | null = null;
   private listeners = new Set<(event: HIDInputReportEvent) => void>();
@@ -149,7 +150,7 @@ export class VirtualGKDevice {
     this.productId = options.productId ?? 0x502f;
     this.productName = options.productName ?? 'GK888B RGB Virtual';
     this.firmwareVersion = options.firmwareVersion ?? 'GK888B;V1.23;HW2.0';
-    this.standardModeIgnoreFlash = options.standardModeIgnoreFlash ?? false;
+    this.customModeEnabled = options.customModeEnabled ?? true;
     this.dropSlotsOnWriteAttempt = options.dropSlotsOnWriteAttempt ?? new Map();
     this.pressCounts =
       options.pressCounts ?? Array.from({ length: GK_MAX_SLOTS }, (_, i) => (i + 1) * 10);
@@ -167,6 +168,10 @@ export class VirtualGKDevice {
           const slot = bindingKey(layer, key.keyIndex);
           const custom = options.initialBindings?.get(slot);
           const defCode = layer === 1 ? key.defaultTop : key.defaultFn;
+          this.factoryDefaultSlots.set(
+            slot,
+            buildSlotPacketsFromBinding(layer, key.keyIndex, undefined, defCode)
+          );
           this.flashSlots.set(
             slot,
             buildSlotPacketsFromBinding(layer, key.keyIndex, custom, defCode)
@@ -247,7 +252,11 @@ export class VirtualGKDevice {
     }
 
     if (cmd === 0xf2) {
-      const entries = Array.from(this.flashSlots.entries()).sort(([a], [b]) => {
+      const sourceSlots =
+        !this.customModeEnabled && this.factoryDefaultSlots.size > 0
+          ? this.factoryDefaultSlots
+          : this.flashSlots;
+      const entries = Array.from(sourceSlots.entries()).sort(([a], [b]) => {
         const [la, ka] = a.split(':').map(Number);
         const [lb, kb] = b.split(':').map(Number);
         return la !== lb ? la - lb : ka - kb;
@@ -334,10 +343,8 @@ export class VirtualGKDevice {
     }
 
     if (cmd === 0xf6 && this.stagingSlots) {
-      if (!this.standardModeIgnoreFlash) {
-        for (const [slot, pkts] of this.stagingSlots.entries()) {
-          this.flashSlots.set(slot, pkts);
-        }
+      for (const [slot, pkts] of this.stagingSlots.entries()) {
+        this.flashSlots.set(slot, pkts);
       }
       this.stagingSlots = null;
     }
