@@ -1,5 +1,8 @@
 # GTune For Web
 
+[![CI Verification](https://github.com/junhyun1001/GTune-For-Web/actions/workflows/ci.yml/badge.svg)](https://github.com/junhyun1001/GTune-For-Web/actions/workflows/ci.yml)
+[![Deploy to GitHub Pages](https://github.com/junhyun1001/GTune-For-Web/actions/workflows/deploy.yml/badge.svg)](https://github.com/junhyun1001/GTune-For-Web/actions/workflows/deploy.yml)
+
 > **한성 GK868B/GK888B/GK893B/GK898B/GK998B 호환 비공식 웹 튜너**  
 > ⚠️ **한성 무접점 블루투스 5.0(BT 5.0) 모델 전용**입니다. (비블루투스 구형 모델 및 타 펌웨어 시리즈 미지원)
 
