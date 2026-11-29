@@ -10,6 +10,8 @@
 
 - **웹 바로 사용하기 (GitHub Pages)**: https://junhyun1001.github.io/GTune-For-Web/
 
+![GTune For Web 실행 화면](./docs/images/preview-keymap.jpg)
+
 ---
 
 ## ⚠️ 사용 전 필수 주의사항
