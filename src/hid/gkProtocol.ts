@@ -420,4 +420,55 @@ export class GKProtocolClient {
     await this.transport.sendPacket64(endCmd, '0xF6 플래시 저장 커밋');
     await sleep(commitDelayMs);
   }
+
+  /** 0xD9: 키보드 일반 키 입력 잠금(false -> 0x00) / 잠금 해제(true -> 0x01) */
+  async setKeyInputEnabled(enabled: boolean): Promise<void> {
+    const cmd = new Uint8Array(GK_REPORT_SIZE);
+    cmd[0] = 0x00;
+    cmd[1] = 0xd9;
+    cmd[2] = enabled ? 0x01 : 0x00;
+    await this.transport.sendPacket64(
+      cmd,
+      enabled ? '0xD9 키 입력 잠금 해제' : '0xD9 키 입력 일시 잠금'
+    );
+    if (enabled) {
+      await sleep(50);
+    }
+  }
+
+  private async waitForCommandAck(expectedByte: number, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(
+          `보정 완료 응답(0x${expectedByte.toString(16).toUpperCase()}) 시간 초과 (${Math.round(timeoutMs / 1000)}초)`
+        );
+      }
+      const pkt = await this.transport.receivePacket64(remaining);
+      if (pkt[1] === expectedByte || pkt[0] === expectedByte) {
+        return;
+      }
+    }
+  }
+
+  /** 0xDB -> 0xDA: 릴리즈 캘리브레이션 (전체 키 무부하 기준점 재보정) */
+  async runReleaseCalibration(timeoutMs = 15000): Promise<void> {
+    this.transport.clearQueues();
+    const cmd = new Uint8Array(GK_REPORT_SIZE);
+    cmd[0] = 0x00;
+    cmd[1] = 0xdb;
+    await this.transport.sendPacket64(cmd, '0xDB 릴리즈 캘리브레이션 시작');
+    await this.waitForCommandAck(0xda, timeoutMs);
+  }
+
+  /** 0xDD -> 0xDE: 프레스 캘리브레이션 (눌린 키 입력 기준점 재보정) */
+  async runPressCalibration(timeoutMs = 15000): Promise<void> {
+    this.transport.clearQueues();
+    const cmd = new Uint8Array(GK_REPORT_SIZE);
+    cmd[0] = 0x00;
+    cmd[1] = 0xdd;
+    await this.transport.sendPacket64(cmd, '0xDD 프레스 캘리브레이션 시작');
+    await this.waitForCommandAck(0xde, timeoutMs);
+  }
 }

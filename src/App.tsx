@@ -1,4 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalibrationFeedback,
+  CalibrationMode,
+  CalibrationPanel,
+} from './components/CalibrationPanel';
 import { KeyboardView, ViewMode } from './components/KeyboardView';
 import { KeyMapperPanel } from './components/KeyMapperPanel';
 import {
@@ -17,6 +22,21 @@ import {
 } from './models/deviceRegistry';
 import { getHWCodeFromBrowserCode, getHWKeyInfo } from './models/keycodes';
 import { KEYBOARD_LAYOUTS, KeyboardLayoutDef } from './models/layouts';
+import {
+  copyHeatmapCardToClipboard,
+  downloadHeatmapCardPng,
+} from './utils/heatmapCardExporter';
+import {
+  buildDeviceHistoryKey,
+  clearPressHistory,
+  computePressAnalytics,
+  findBaselineSnapshot,
+  loadPressHistory,
+  PressComparisonMode,
+  PressSnapshotRecord,
+  savePressSnapshot,
+  SWITCH_LIFETIME_PRESSES,
+} from './utils/pressHistory';
 import { parseProProfileXml, serializeProProfileXml } from './utils/proProfile';
 
 interface ConnectedDeviceState {
@@ -221,10 +241,24 @@ export const App: React.FC = () => {
     label: string;
     code: string;
   } | null>(null);
+  const [heatmapCompareMode, setHeatmapCompareMode] = useState<PressComparisonMode>('total');
+  const [pressHistory, setPressHistory] = useState<PressSnapshotRecord[]>([]);
+  const [isExportingCard, setIsExportingCard] = useState<boolean>(false);
+  const [showCalibration, setShowCalibration] = useState<boolean>(false);
+  const [calibrationPending, setCalibrationPending] = useState<CalibrationMode | null>(null);
+  const [calibrationRunning, setCalibrationRunning] = useState<CalibrationMode | null>(null);
+  const [isKeyInputLocked, setIsKeyInputLocked] = useState<boolean>(false);
+  const [calibrationFeedback, setCalibrationFeedback] = useState<CalibrationFeedback | null>(null);
 
   const logSeqRef = useRef<number>(1);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pressedBrowserCodesRef = useRef<Map<string, number[]>>(new Map());
+  const isKeyInputLockedRef = useRef<boolean>(false);
+
+  const updateKeyInputLocked = useCallback((locked: boolean) => {
+    isKeyInputLockedRef.current = locked;
+    setIsKeyInputLocked(locked);
+  }, []);
 
   const appendLog = useCallback((entry: Omit<PacketLogEntry, 'id' | 'timestamp'>) => {
     const now = new Date();
@@ -263,6 +297,16 @@ export const App: React.FC = () => {
       setSnapshot(data);
       setDraftBindings(cloneBindingsMap(data.bindings));
       const targetLayout = KEYBOARD_LAYOUTS[spec?.layoutKind ?? '82'];
+      const targetModel = spec?.modelCode ?? 'GK888B';
+      const devHistoryKey = buildDeviceHistoryKey(device.vendorId, device.productId, targetModel);
+      const updatedHistory = savePressSnapshot({
+        deviceKey: devHistoryKey,
+        modelCode: targetModel,
+        firmwareVersion: data.firmwareVersion,
+        counts: data.pressCounts,
+        layoutKeyCount: targetLayout.keys.length,
+      });
+      setPressHistory(updatedHistory);
       const loadedCustomCount = findBindingMismatches(
         data.bindings,
         new Map(),
@@ -301,6 +345,9 @@ export const App: React.FC = () => {
       if (transportRef.current?.currentDevice === ev.device) {
         void transportRef.current.close();
         setConnected(null);
+        setCalibrationPending(null);
+        setCalibrationRunning(null);
+        updateKeyInputLocked(false);
         appendLog({
           direction: 'INFO',
           summary: 'USB 키보드 연결이 해제되었습니다.',
@@ -314,7 +361,19 @@ export const App: React.FC = () => {
       mounted = false;
       navigator.hid.removeEventListener('disconnect', onDisconnect);
     };
-  }, [appendLog, syncDeviceAndRead]);
+  }, [appendLog, syncDeviceAndRead, updateKeyInputLocked]);
+
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      if (isKeyInputLockedRef.current && transportRef.current?.currentDevice?.opened) {
+        void clientRef.current?.setKeyInputEnabled(true);
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, []);
 
   const handleConnectClick = async () => {
     setErrorMessage(null);
@@ -366,6 +425,16 @@ export const App: React.FC = () => {
       } else {
         setSnapshot(data);
         setDraftBindings(cloneBindingsMap(data.bindings));
+        const targetModel = connected.spec?.modelCode ?? selectedModel;
+        const devHistoryKey = buildDeviceHistoryKey(connected.vid, connected.pid, targetModel);
+        const updatedHistory = savePressSnapshot({
+          deviceKey: devHistoryKey,
+          modelCode: targetModel,
+          firmwareVersion: data.firmwareVersion,
+          counts: data.pressCounts,
+          layoutKeyCount: targetLayout.keys.length,
+        });
+        setPressHistory(updatedHistory);
         if (loadedCustomCount === 0) {
           setWarningMessage(
             `키보드에서 모든 키가 기본값으로 읽혔습니다. 현재 일반(표준) 모드라면 기존에 저장해 둔 커스텀 키가 표시되지 않으며, 이 상태로 저장하면 기존 커스텀 키가 모두 기본값으로 초기화될 수 있습니다. ${customModeHint.fullInstruction} 커스텀 모드 불빛을 켠 뒤 [다시 읽기]를 먼저 눌러 주세요.`
@@ -381,13 +450,195 @@ export const App: React.FC = () => {
   };
 
   const handleDisconnectClick = async () => {
+    if (isKeyInputLockedRef.current && transportRef.current?.currentDevice?.opened) {
+      try {
+        await clientRef.current?.setKeyInputEnabled(true);
+      } catch {
+        // Ignore unlock failure during explicit disconnect
+      }
+    }
     await transportRef.current?.close();
     setConnected(null);
     setSnapshot(null);
     setDraftBindings(new Map());
+    setCalibrationPending(null);
+    setCalibrationRunning(null);
+    updateKeyInputLocked(false);
+    setCalibrationFeedback(null);
     setStatusMessage(null);
     setWarningMessage(null);
     setErrorMessage(null);
+  };
+
+  const closeCalibrationSafely = async () => {
+    if (isKeyInputLockedRef.current && transportRef.current?.currentDevice?.opened) {
+      setIsBusy(true);
+      try {
+        await clientRef.current?.setKeyInputEnabled(true);
+      } catch {
+        // Best-effort unlock when closing calibration panel
+      } finally {
+        updateKeyInputLocked(false);
+        setCalibrationPending(null);
+        setIsBusy(false);
+      }
+    } else {
+      setCalibrationPending(null);
+    }
+    setShowCalibration(false);
+  };
+
+  const handleToggleCalibration = async () => {
+    if (calibrationRunning !== null) return;
+    if (showCalibration) {
+      await closeCalibrationSafely();
+    } else {
+      setIsKeyTesterActive(false);
+      setShowCalibration(true);
+    }
+  };
+
+  const handleToggleKeyTester = async () => {
+    if (calibrationRunning !== null) return;
+    if (showCalibration) {
+      await closeCalibrationSafely();
+      setIsKeyTesterActive(true);
+      return;
+    }
+    setIsKeyTesterActive((v) => !v);
+  };
+
+  const handlePrepareReleaseCalibration = () => {
+    if (!connected || isBusy || calibrationRunning !== null) return;
+    setCalibrationFeedback(null);
+    setCalibrationPending('release');
+  };
+
+  const handlePreparePressCalibration = async () => {
+    if (!connected || !clientRef.current || isBusy || calibrationRunning !== null) return;
+    setCalibrationFeedback(null);
+    setIsBusy(true);
+    try {
+      await clientRef.current.setKeyInputEnabled(false);
+      updateKeyInputLocked(true);
+      setCalibrationPending('press');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCalibrationFeedback({
+        kind: 'error',
+        message: `키 입력 잠금 설정에 실패했습니다: ${msg}`,
+      });
+      setShowPacketLog(true);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleCancelCalibrationPending = async () => {
+    if (isBusy || calibrationRunning !== null) return;
+    if (isKeyInputLockedRef.current && transportRef.current?.currentDevice?.opened) {
+      setIsBusy(true);
+      try {
+        await clientRef.current?.setKeyInputEnabled(true);
+        updateKeyInputLocked(false);
+        setCalibrationPending(null);
+        setCalibrationFeedback({
+          kind: 'warning',
+          message: '보정을 취소했고 키 입력 잠금을 해제했습니다.',
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setCalibrationFeedback({
+          kind: 'error',
+          message: `키 입력 잠금 해제에 실패했습니다: ${msg}`,
+        });
+        setShowPacketLog(true);
+      } finally {
+        setIsBusy(false);
+      }
+    } else {
+      setCalibrationPending(null);
+      setCalibrationFeedback(null);
+    }
+  };
+
+  const handleConfirmStartCalibration = async () => {
+    if (!connected || !clientRef.current || !calibrationPending || isBusy || calibrationRunning !== null) {
+      return;
+    }
+    const mode = calibrationPending;
+    setCalibrationPending(null);
+    setCalibrationRunning(mode);
+    setCalibrationFeedback(null);
+    setIsBusy(true);
+
+    let locked = isKeyInputLockedRef.current;
+    try {
+      if (!locked) {
+        await clientRef.current.setKeyInputEnabled(false);
+        locked = true;
+        updateKeyInputLocked(true);
+      }
+      if (mode === 'release') {
+        await clientRef.current.runReleaseCalibration();
+        setCalibrationFeedback({
+          kind: 'success',
+          message: '릴리즈 캘리브레이션이 완료되었습니다. 키 입력이 정상적으로 동작하는지 확인해 주세요.',
+        });
+      } else {
+        await clientRef.current.runPressCalibration();
+        setCalibrationFeedback({
+          kind: 'success',
+          message: '프레스 캘리브레이션이 완료되었습니다. 이제 키에서 손을 떼고 정상 입력 여부를 확인해 주세요.',
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const label = mode === 'release' ? '릴리즈 캘리브레이션' : '프레스 캘리브레이션';
+      setCalibrationFeedback({
+        kind: 'error',
+        message: `${label} 실패: ${msg}`,
+      });
+      setShowPacketLog(true);
+    } finally {
+      if (locked && transportRef.current?.currentDevice?.opened) {
+        try {
+          await clientRef.current.setKeyInputEnabled(true);
+        } catch (unlockErr) {
+          const uMsg = unlockErr instanceof Error ? unlockErr.message : String(unlockErr);
+          setCalibrationFeedback({
+            kind: 'error',
+            message: `키 입력 잠금 자동 해제에 실패했습니다: ${uMsg}. [키 잠금 해제] 버튼 또는 USB 재연결을 시도해 주세요.`,
+          });
+        }
+      }
+      updateKeyInputLocked(false);
+      setCalibrationRunning(null);
+      setIsBusy(false);
+    }
+  };
+
+  const handleEmergencyUnlockKeyInput = async () => {
+    if (!connected || !clientRef.current || calibrationRunning !== null) return;
+    setIsBusy(true);
+    try {
+      await clientRef.current.setKeyInputEnabled(true);
+      updateKeyInputLocked(false);
+      setCalibrationPending(null);
+      setCalibrationFeedback({
+        kind: 'success',
+        message: '키 입력 잠금 해제 명령(0xD9 0x01)을 전송했습니다.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCalibrationFeedback({
+        kind: 'error',
+        message: `키 잠금 해제 실패: ${msg}`,
+      });
+      setShowPacketLog(true);
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const activePreset = useMemo(
@@ -717,8 +968,98 @@ export const App: React.FC = () => {
     }
   };
 
-  const activePressCounts = !isPreviewingOtherModel && snapshot ? snapshot.pressCounts : null;
+  const activeDeviceHistoryKey = useMemo(() => {
+    if (connected && !isPreviewingOtherModel) {
+      return buildDeviceHistoryKey(
+        connected.vid,
+        connected.pid,
+        connected.spec?.modelCode ?? selectedModel
+      );
+    }
+    return buildDeviceHistoryKey(
+      undefined,
+      activePreset.defaultPid,
+      selectedModel
+    );
+  }, [activePreset.defaultPid, connected, isPreviewingOtherModel, selectedModel]);
+
+  useEffect(() => {
+    setPressHistory(loadPressHistory(activeDeviceHistoryKey));
+  }, [activeDeviceHistoryKey]);
+
+  const rawPressCounts = !isPreviewingOtherModel && snapshot ? snapshot.pressCounts : null;
+
+  const baselineSnapshot = useMemo(
+    () => findBaselineSnapshot(pressHistory, heatmapCompareMode),
+    [heatmapCompareMode, pressHistory]
+  );
+
+  const pressAnalytics = useMemo(
+    () =>
+      computePressAnalytics({
+        counts: rawPressCounts,
+        layout: activeLayout,
+        macLabels,
+        baseline: baselineSnapshot,
+        mode: heatmapCompareMode,
+        snapshotCount: pressHistory.length,
+      }),
+    [activeLayout, baselineSnapshot, heatmapCompareMode, macLabels, pressHistory.length, rawPressCounts]
+  );
+
+  const activePressCounts = pressAnalytics ? pressAnalytics.effectiveCounts : null;
   const activeRgbColors = !isPreviewingOtherModel && snapshot ? snapshot.rgbColors : null;
+
+  const handleClearPressHistory = () => {
+    clearPressHistory(activeDeviceHistoryKey);
+    setPressHistory([]);
+    setHeatmapCompareMode('total');
+    setStatusMessage('이 브라우저에 저장된 타건 히스토리 기록을 초기화했습니다.');
+  };
+
+  const handleDownloadHeatmapCard = async () => {
+    if (!pressAnalytics) return;
+    setIsExportingCard(true);
+    setErrorMessage(null);
+    try {
+      const filename = await downloadHeatmapCardPng({
+        layout: activeLayout,
+        modelTitle: activePreset.title,
+        modelSubtitle: activePreset.subtitle,
+        firmwareVersion: fwInfo?.chipLabel ?? snapshot?.firmwareVersion ?? 'N/A',
+        macLabels,
+        analytics: pressAnalytics,
+      });
+      setStatusMessage(`타건 히트맵 요약 카드(${filename})를 PNG로 저장했습니다.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMessage(`요약 카드 저장 실패: ${msg}`);
+    } finally {
+      setIsExportingCard(false);
+    }
+  };
+
+  const handleCopyHeatmapCard = async () => {
+    if (!pressAnalytics) return;
+    setIsExportingCard(true);
+    setErrorMessage(null);
+    try {
+      await copyHeatmapCardToClipboard({
+        layout: activeLayout,
+        modelTitle: activePreset.title,
+        modelSubtitle: activePreset.subtitle,
+        firmwareVersion: fwInfo?.chipLabel ?? snapshot?.firmwareVersion ?? 'N/A',
+        macLabels,
+        analytics: pressAnalytics,
+      });
+      setStatusMessage('타건 히트맵 요약 카드를 클립보드에 복사했습니다. (Cmd/Ctrl + V로 붙여넣기 가능)');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMessage(`클립보드 복사 실패: ${msg}`);
+    } finally {
+      setIsExportingCard(false);
+    }
+  };
 
   const selectedKeyDef = useMemo(
     () =>
@@ -1103,27 +1444,33 @@ export const App: React.FC = () => {
           <div className="stage-header">
             <div>
               <h2>
-                {activePreset.title} ({activePreset.subtitle}) —{' '}
-                {activeLayer === 1 ? '일반 입력 (Top)' : 'FN 조합 레이어'}
+                {showCalibration
+                  ? '스위치 보정 (무접점 캘리브레이션)'
+                  : `${activePreset.title} (${activePreset.subtitle}) — ${
+                      activeLayer === 1 ? '일반 입력 (Top)' : 'FN 조합 레이어'
+                    }`}
               </h2>
               <p className="stage-caption">
-                {isKeyTesterActive
-                  ? '키 테스트 모드: Tab·Space·방향키 스크롤을 막고 입력 확인된 키를 초록색 점으로 기록합니다.'
-                  : '변경하고 싶은 키캡을 클릭한 뒤, 아래 키 매핑 편집 패널에서 새 키를 선택하세요.'}
+                {showCalibration
+                  ? '무접점 키보드의 정전용량 기준점(릴리즈)과 눌림 임계값(프레스)을 다시 측정해 입력 오류를 보정합니다.'
+                  : isKeyTesterActive
+                    ? '키 테스트 모드: Tab·Space·방향키 스크롤을 막고 입력 확인된 키를 초록색 점으로 기록합니다.'
+                    : '변경하고 싶은 키캡을 클릭한 뒤, 아래 키 매핑 편집 패널에서 새 키를 선택하세요.'}
               </p>
             </div>
             <div className="stage-actions">
               <button
                 type="button"
                 className={`btn btn-small ${isKeyTesterActive ? 'btn-tester-active' : 'btn-secondary'}`}
+                disabled={calibrationRunning !== null}
                 onClick={(e) => {
                   e.currentTarget.blur();
-                  setIsKeyTesterActive((v) => !v);
+                  void handleToggleKeyTester();
                 }}
               >
                 {isKeyTesterActive ? '키 테스트: 켜짐' : '키 테스트'}
               </button>
-              {isKeyTesterActive && testedKeyIndices.size > 0 && (
+              {isKeyTesterActive && !showCalibration && testedKeyIndices.size > 0 && (
                 <button
                   type="button"
                   className="btn btn-ghost btn-small"
@@ -1138,6 +1485,17 @@ export const App: React.FC = () => {
               )}
               <button
                 type="button"
+                className={`btn btn-small ${showCalibration ? 'btn-calib-active' : 'btn-secondary'}`}
+                disabled={calibrationRunning !== null}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void handleToggleCalibration();
+                }}
+              >
+                {showCalibration ? '스위치 보정: 열림' : '스위치 보정'}
+              </button>
+              <button
+                type="button"
                 className="btn btn-ghost btn-small"
                 onClick={() => setShowPacketLog((v) => !v)}
               >
@@ -1146,7 +1504,31 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          {isKeyTesterActive && (
+          {showCalibration ? (
+            <CalibrationPanel
+              isConnected={connected !== null}
+              isBusy={isBusy}
+              pendingMode={calibrationPending}
+              runningMode={calibrationRunning}
+              isKeyInputLocked={isKeyInputLocked}
+              feedback={calibrationFeedback}
+              onPrepareRelease={handlePrepareReleaseCalibration}
+              onPreparePress={() => {
+                void handlePreparePressCalibration();
+              }}
+              onConfirmStart={() => {
+                void handleConfirmStartCalibration();
+              }}
+              onCancelPending={() => {
+                void handleCancelCalibrationPending();
+              }}
+              onEmergencyUnlock={() => {
+                void handleEmergencyUnlockKeyInput();
+              }}
+            />
+          ) : (
+            <>
+              {isKeyTesterActive && (
             <div className="tester-status-bar">
               <span>
                 실시간 키 테스트 중 — <strong>확인: {testedKeyIndices.size}/{activeLayout.keys.length}키</strong> · 동시 입력 {pressedKeyIndices.size}키
@@ -1156,6 +1538,65 @@ export const App: React.FC = () => {
                   ? `최근 입력: ${lastTestedEvent.label} (${lastTestedEvent.code})`
                   : '아무 키나 눌러보세요 (Fn · OS 단축키 제외)'}
               </span>
+            </div>
+          )}
+
+          {viewMode === 'heatmap' && (
+            <div className="heatmap-toolbar">
+              <div className="heatmap-compare-group">
+                <span className="heatmap-toolbar-label">히트맵 기준</span>
+                <div className="segmented-row">
+                  {([
+                    ['total', '전체 누적'],
+                    ['prev', '직전 기록 대비'],
+                    ['7d', '7일 전 대비'],
+                    ['30d', '30일 전 대비'],
+                  ] as const).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`seg-btn ${heatmapCompareMode === mode ? 'active' : ''}`}
+                      disabled={mode !== 'total' && pressHistory.length < 2}
+                      onClick={() => setHeatmapCompareMode(mode)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <span className="heatmap-history-meta">
+                  {pressHistory.length > 0
+                    ? `로컬 기록 ${pressHistory.length}일치 저장됨${baselineSnapshot && heatmapCompareMode !== 'total' ? ` (기준: ${baselineSnapshot.dateKey})` : ''}`
+                    : '연결 후 0xE3 조회 시 자동 기록됩니다'}
+                </span>
+              </div>
+
+              <div className="heatmap-export-actions">
+                {pressHistory.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-small"
+                    onClick={handleClearPressHistory}
+                  >
+                    기록 초기화
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-small"
+                  disabled={!pressAnalytics || isExportingCard}
+                  onClick={handleCopyHeatmapCard}
+                >
+                  이미지 복사
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-small"
+                  disabled={!pressAnalytics || isExportingCard}
+                  onClick={handleDownloadHeatmapCard}
+                >
+                  {isExportingCard ? '생성 중…' : '요약 카드 PNG 저장'}
+                </button>
+              </div>
             </div>
           )}
 
@@ -1172,9 +1613,50 @@ export const App: React.FC = () => {
             testedKeyIndices={isKeyTesterActive ? testedKeyIndices : undefined}
             onSelectKey={setSelectedKeyIndex}
           />
+
+          {viewMode === 'heatmap' && pressAnalytics && (
+            <div className="heatmap-insights-grid">
+              <div className="insight-card">
+                <span className="insight-title">최다 입력 TOP 5</span>
+                <div className="top-key-chips">
+                  {pressAnalytics.topKeys.length > 0 ? (
+                    pressAnalytics.topKeys.map((k, idx) => (
+                      <span key={k.keyIndex} className="top-key-chip">
+                        <strong>{idx + 1}. {k.label}</strong>
+                        <span>{k.count.toLocaleString('ko-KR')}회 ({k.sharePercent.toFixed(1)}%)</span>
+                      </span>
+                    ))
+                  ) : (
+                    <span className="insight-muted">기간 내 추가 입력이 없습니다.</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="insight-card">
+                <span className="insight-title">왼손 / 오른손 타건 밸런스</span>
+                <div className="balance-row">
+                  <span>왼손 {pressAnalytics.leftHandPercent}% ({pressAnalytics.leftHandCount.toLocaleString('ko-KR')})</span>
+                  <span>오른손 {pressAnalytics.rightHandPercent}% ({pressAnalytics.rightHandCount.toLocaleString('ko-KR')})</span>
+                </div>
+                <div className="balance-track">
+                  <div
+                    className="balance-fill-left"
+                    style={{ width: `${pressAnalytics.leftHandPercent}%` }}
+                  />
+                </div>
+                <span className="insight-muted">
+                  {pressAnalytics.isResetDetected
+                    ? '펌웨어 초기화로 카운터 리셋이 감지되어 현재 누적값으로 표시합니다.'
+                    : `최다 키 스위치 수명 사용률: ${pressAnalytics.wearPercent.toFixed(3)}% (${(SWITCH_LIFETIME_PRESSES / 10_000).toLocaleString('ko-KR')}만 회 기준)`}
+                </span>
+              </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
 
-        {!isKeyTesterActive && (
+        {!isKeyTesterActive && !showCalibration && (
           <KeyMapperPanel
             selectedKey={selectedKeyDef}
             activeLayer={activeLayer}

@@ -260,4 +260,133 @@ describe('App integration — safety guards and full HID workflows', () => {
       expect(screen.getByRole('button', { name: 'USB 키보드 연결 (WebHID)' })).toBeInTheDocument();
     });
   });
+
+  it('replaces keyboard layout with calibration tab and hides key mapper panel while open', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+    });
+    await connectVirtualKeyboard(device);
+
+    expect(screen.getByTitle('Caps Lock (하드웨어 코드 42)')).toBeInTheDocument();
+    expect(document.querySelector('.keyboard-plate')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '스위치 보정' }));
+
+    expect(screen.getByRole('button', { name: '스위치 보정: 열림' })).toBeInTheDocument();
+    expect(document.querySelector('.keyboard-plate')).toBeNull();
+    expect(screen.queryByTitle('Caps Lock (하드웨어 코드 42)')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /1\. 릴리즈 캘리브레이션/ })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '스위치 보정: 열림' }));
+
+    expect(document.querySelector('.keyboard-plate')).not.toBeNull();
+    expect(screen.getByTitle('Caps Lock (하드웨어 코드 42)')).toBeInTheDocument();
+  });
+
+  it('runs release calibration 2-step flow and unlocks keyboard input afterwards', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+    });
+    await connectVirtualKeyboard(device);
+
+    fireEvent.click(screen.getByRole('button', { name: '스위치 보정' }));
+    fireEvent.click(screen.getByRole('button', { name: /1\. 릴리즈 캘리브레이션/ }));
+
+    expect(screen.getByText('릴리즈 캘리브레이션 실행 전 확인')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '보정 시작' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/릴리즈 캘리브레이션이 완료되었습니다/)
+      ).toBeInTheDocument();
+    });
+    expect(device.sentReports.some((pkt) => pkt[1] === 0xdb)).toBe(true);
+    expect(device.keyLockHistory).toEqual([false, true]);
+    expect(device.keyInputEnabled).toBe(true);
+  });
+
+  it('locks key input before press calibration confirmation and unlocks after completion', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+    });
+    await connectVirtualKeyboard(device);
+
+    fireEvent.click(screen.getByRole('button', { name: '스위치 보정' }));
+    fireEvent.click(screen.getByRole('button', { name: /2\. 프레스 캘리브레이션/ }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('프레스 캘리브레이션 실행 전 확인 (키 입력 일시 잠금됨)')
+      ).toBeInTheDocument();
+    });
+    expect(device.keyInputEnabled).toBe(false);
+    expect(screen.getByText('키 입력 일시 잠금 중')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '보정 시작' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/프레스 캘리브레이션이 완료되었습니다/)
+      ).toBeInTheDocument();
+    });
+    expect(device.sentReports.some((pkt) => pkt[1] === 0xdd)).toBe(true);
+    expect(device.keyLockHistory).toEqual([false, true]);
+    expect(device.keyInputEnabled).toBe(true);
+  });
+
+  it('unlocks keyboard input when user cancels pending press calibration', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+    });
+    await connectVirtualKeyboard(device);
+
+    fireEvent.click(screen.getByRole('button', { name: '스위치 보정' }));
+    fireEvent.click(screen.getByRole('button', { name: /2\. 프레스 캘리브레이션/ }));
+
+    await waitFor(() => {
+      expect(device.keyInputEnabled).toBe(false);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '취소' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('보정을 취소했고 키 입력 잠금을 해제했습니다.')
+      ).toBeInTheDocument();
+    });
+    expect(device.keyLockHistory).toEqual([false, true]);
+    expect(device.keyInputEnabled).toBe(true);
+  });
+
+  it('always unlocks keyboard input and opens packet inspector when calibration times out', async () => {
+    const device = new VirtualGKDevice({
+      productId: 0x502f,
+      layout: KEYBOARD_LAYOUTS['82'],
+      failPressCalibration: true,
+    });
+    await connectVirtualKeyboard(device);
+
+    fireEvent.click(screen.getByRole('button', { name: '스위치 보정' }));
+    fireEvent.click(screen.getByRole('button', { name: /2\. 프레스 캘리브레이션/ }));
+
+    await waitFor(() => {
+      expect(device.keyInputEnabled).toBe(false);
+    });
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('button', { name: '보정 시작' }));
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    vi.useRealTimers();
+
+    expect(device.keyInputEnabled).toBe(true);
+    expect(device.keyLockHistory).toEqual([false, true]);
+    expect(screen.getByText(/프레스 캘리브레이션 실패:/)).toBeInTheDocument();
+    expect(screen.getByText('실시간 WebHID 64B 패킷 인스펙터')).toBeInTheDocument();
+  });
 });

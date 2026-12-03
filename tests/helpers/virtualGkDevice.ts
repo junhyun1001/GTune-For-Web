@@ -18,6 +18,8 @@ export interface VirtualGKDeviceOptions {
   rgbColors?: RGBColor[];
   customModeEnabled?: boolean;
   dropSlotsOnWriteAttempt?: Map<number, Set<string>>;
+  failReleaseCalibration?: boolean;
+  failPressCalibration?: boolean;
 }
 
 function toBytes(data: BufferSource): Uint8Array {
@@ -140,6 +142,10 @@ export class VirtualGKDevice {
 
   readonly sentReports: Uint8Array[] = [];
   writeSessionCount = 0;
+  keyInputEnabled = true;
+  readonly keyLockHistory: boolean[] = [];
+  failReleaseCalibration: boolean;
+  failPressCalibration: boolean;
 
   private factoryDefaultSlots = new Map<string, Uint8Array[]>();
   private flashSlots = new Map<string, Uint8Array[]>();
@@ -152,6 +158,8 @@ export class VirtualGKDevice {
     this.firmwareVersion = options.firmwareVersion ?? 'GK888B;V1.23;HW2.0';
     this.customModeEnabled = options.customModeEnabled ?? true;
     this.dropSlotsOnWriteAttempt = options.dropSlotsOnWriteAttempt ?? new Map();
+    this.failReleaseCalibration = options.failReleaseCalibration ?? false;
+    this.failPressCalibration = options.failPressCalibration ?? false;
     this.pressCounts =
       options.pressCounts ?? Array.from({ length: GK_MAX_SLOTS }, (_, i) => (i + 1) * 10);
     this.rgbColors =
@@ -347,6 +355,32 @@ export class VirtualGKDevice {
         this.flashSlots.set(slot, pkts);
       }
       this.stagingSlots = null;
+      return;
+    }
+
+    if (cmd === 0xd9) {
+      this.keyInputEnabled = pkt[2] !== 0x00;
+      this.keyLockHistory.push(this.keyInputEnabled);
+      return;
+    }
+
+    if (cmd === 0xdb) {
+      if (!this.failReleaseCalibration) {
+        const ack = new Uint8Array(GK_REPORT_SIZE);
+        ack[0] = 0x00;
+        ack[1] = 0xda;
+        this.emitInputReport(ack);
+      }
+      return;
+    }
+
+    if (cmd === 0xdd) {
+      if (!this.failPressCalibration) {
+        const ack = new Uint8Array(GK_REPORT_SIZE);
+        ack[0] = 0x00;
+        ack[1] = 0xde;
+        this.emitInputReport(ack);
+      }
     }
   }
 
