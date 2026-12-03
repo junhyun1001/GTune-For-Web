@@ -2,6 +2,7 @@ import React from 'react';
 import { bindingKey, ParsedKeyBinding, RGBColor } from '../hid/gkProtocol';
 import { getHWKeyInfo } from '../models/keycodes';
 import { KeyboardLayoutDef, PhysicalKeyDef } from '../models/layouts';
+import { formatCompactCount, getHeatmapBackground } from '../utils/heatmapTheme';
 
 export type ViewMode = 'mapping' | 'heatmap' | 'rgb';
 
@@ -21,23 +22,6 @@ export interface KeyboardViewProps {
 
 const UNIT_PX = 54;
 const GAP_PX = 5;
-
-function formatCompactCount(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 10_000) return `${(count / 1_000).toFixed(1)}k`;
-  return count.toLocaleString('ko-KR');
-}
-
-function getHeatmapBackground(count: number, maxCount: number): string {
-  if (count <= 0 || maxCount <= 0) {
-    return 'rgba(30, 41, 59, 0.85)';
-  }
-  const ratio = Math.min(1, Math.sqrt(count / maxCount));
-  const hue = Math.round(210 - ratio * 195);
-  const sat = Math.round(65 + ratio * 25);
-  const light = Math.round(24 + ratio * 24);
-  return `hsl(${hue}, ${sat}%, ${light}%)`;
-}
 
 function resolveKeyLabel(
   key: PhysicalKeyDef,

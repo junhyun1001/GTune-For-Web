@@ -144,4 +144,43 @@ describe('GKProtocolClient — 64B HID packet contract', () => {
     });
     expect(after.get(bindingKey(2, 10))).toEqual(macroBinding);
   });
+
+  it('sends 0xD9 key input lock (0x00) and unlock (0x01) packets', async () => {
+    const device = new VirtualGKDevice({ layout: KEYBOARD_LAYOUTS['82'] });
+    const client = await createClient(device);
+
+    await client.setKeyInputEnabled(false);
+    expect(device.keyInputEnabled).toBe(false);
+    expect(device.sentReports[0][1]).toBe(0xd9);
+    expect(device.sentReports[0][2]).toBe(0x00);
+
+    await client.setKeyInputEnabled(true);
+    expect(device.keyInputEnabled).toBe(true);
+    expect(device.sentReports[1][1]).toBe(0xd9);
+    expect(device.sentReports[1][2]).toBe(0x01);
+    expect(device.keyLockHistory).toEqual([false, true]);
+  });
+
+  it('runs release (0xDB -> 0xDA) and press (0xDD -> 0xDE) calibration handshakes', async () => {
+    const device = new VirtualGKDevice({ layout: KEYBOARD_LAYOUTS['82'] });
+    const client = await createClient(device);
+
+    await client.runReleaseCalibration(500);
+    await client.runPressCalibration(500);
+
+    expect(device.sentReports[0][1]).toBe(0xdb);
+    expect(device.sentReports[1][1]).toBe(0xdd);
+  });
+
+  it('rejects calibration with timeout error when MCU ack is missing', async () => {
+    const device = new VirtualGKDevice({
+      layout: KEYBOARD_LAYOUTS['82'],
+      failReleaseCalibration: true,
+      failPressCalibration: true,
+    });
+    const client = await createClient(device);
+
+    await expect(client.runReleaseCalibration(30)).rejects.toThrow();
+    await expect(client.runPressCalibration(30)).rejects.toThrow();
+  });
 });
